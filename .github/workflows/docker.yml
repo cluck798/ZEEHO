@@ -14,9 +14,20 @@ permissions:
   contents: read
   packages: write
 
+env:
+  IMAGE: ghcr.io/cluck798/zeeho
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+          - platform: linux/arm64
+            arch: arm64
     steps:
       - uses: actions/checkout@v4
 
@@ -27,12 +38,46 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push (${{ matrix.arch }})
         uses: docker/build-push-action@v6
         with:
           context: .
           file: docker/Dockerfile
+          platforms: ${{ matrix.platform }}
           push: true
+          # 关闭 attestation，生成单层清单，兼容群晖等旧版 Docker
+          provenance: false
+          sbom: false
           tags: |
-            ghcr.io/cluck798/zeeho:latest
-            ghcr.io/cluck798/zeeho:${{ github.sha }}
+            ${{ env.IMAGE }}:latest-${{ matrix.arch }}
+            ${{ env.IMAGE }}:${{ github.sha }}-${{ matrix.arch }}
+
+  manifest:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish multi-arch tags
+        run: |
+          # latest / 提交号：多架构清单，按设备自动选择
+          docker buildx imagetools create \
+            -t "$IMAGE:latest" \
+            -t "$IMAGE:${GITHUB_SHA}" \
+            "$IMAGE:latest-amd64" \
+            "$IMAGE:latest-arm64"
+
+          # 单独架构标签
+          docker buildx imagetools create -t "$IMAGE:arm64" "$IMAGE:latest-arm64"
+          docker buildx imagetools create -t "$IMAGE:amd64" "$IMAGE:latest-amd64"

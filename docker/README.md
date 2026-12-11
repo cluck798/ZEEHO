@@ -21,6 +21,38 @@ docker run -d --name zeeho-panel \
   ghcr.io/cluck798/zeeho:latest
 ```
 
+## ARM64（树莓派 / ARM NAS / 路由器）
+
+镜像同时提供 `linux/amd64` 与 `linux/arm64` 两个版本，`latest` 是多架构清单，Docker 会按设备架构自动拉取对应版本，上面的命令在 ARM 设备上可直接使用。
+
+需要指定架构时可用专用标签：
+
+```bash
+docker pull ghcr.io/cluck798/zeeho:arm64    # ARM64
+docker pull ghcr.io/cluck798/zeeho:amd64    # x86_64
+```
+
+本地交叉构建 arm64 镜像：
+
+```bash
+docker buildx build --platform linux/arm64 \
+  -f docker/Dockerfile -t zeeho-panel:arm64 .
+```
+
+在 ARM 设备上用 compose 本地构建时会自动使用 arm64 架构；如需固定架构，可在 `docker-compose.yml` 里加：
+
+```yaml
+services:
+  zeeho:
+    platform: linux/arm64
+```
+
+## 镜像标签
+
+- `latest`：多架构清单（amd64 + arm64），推荐
+- `arm64` / `amd64`：单一架构镜像
+- `<commit-sha>`：对应提交的多架构镜像
+
 ## 可选：访问密码
 
 ```yaml

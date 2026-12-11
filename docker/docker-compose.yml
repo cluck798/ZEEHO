@@ -5,6 +5,8 @@ services:
       dockerfile: docker/Dockerfile
     image: ghcr.io/cluck798/zeeho:latest
     container_name: zeeho-panel
+    # 可选：ARM 设备强制使用 arm64 镜像（多架构镜像通常无需设置，会自动匹配）
+    # platform: linux/arm64
     ports:
       - "8787:8787"
     volumes:

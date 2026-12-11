@@ -100,7 +100,7 @@
 ### 🐳 Docker 版（NAS / 软路由 / 服务器）
 - 零依赖 Node 镜像，浏览器直接访问面板，7×24 在线，不依赖手机后台
 - 一键启动：`cd docker && docker compose up -d --build`，打开 `http://<主机IP>:8787`
-- 镜像：`ghcr.io/cluck798/zeeho:latest`；支持 Basic Auth（`PANEL_USER` / `PANEL_PASS`）
+- 镜像：`ghcr.io/cluck798/zeeho:latest`（amd64 / arm64 多架构，ARM NAS 自动匹配，也可用 `:arm64`）；支持 Basic Auth（`PANEL_USER` / `PANEL_PASS`）
 - 说明见 [docker/README.md](docker/README.md)
 
 ### 🤖 Android 版（APK）
