@@ -4,9 +4,36 @@
 @implementation AppDelegate
 
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
-    self.window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
-    // 与面板页底色一致，启动/旋转过渡不露白边
+    Class shortcutsBridge = NSClassFromString(@"ZeehoShortcutsBridge");
+    SEL refreshSel = NSSelectorFromString(@"refreshShortcuts");
+    if (shortcutsBridge && [shortcutsBridge respondsToSelector:refreshSel]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+        [shortcutsBridge performSelector:refreshSel];
+#pragma clang diagnostic pop
+    }
+
+    return YES;
+}
+
+@end
+
+@interface ZHSceneDelegate : UIResponder <UIWindowSceneDelegate>
+@property (nonatomic, strong) UIWindow *window;
+@end
+
+@implementation ZHSceneDelegate
+
+- (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session
+      options:(UISceneConnectionOptions *)connectionOptions {
+    if (![scene isKindOfClass:[UIWindowScene class]]) return;
+    self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
     self.window.backgroundColor = [UIColor colorWithRed:10/255.0 green:15/255.0 blue:30/255.0 alpha:1.0];
+}
+
+- (void)sceneWillEnterForeground:(UIScene *)scene {
+    // 后台查询不加载面板，避免 panel-open 触发自动补签。
+    if (self.window.rootViewController) return;
     self.window.rootViewController = [[WebViewController alloc] init];
     [self.window makeKeyAndVisible];
 
@@ -26,7 +53,6 @@
             [self.window.rootViewController presentViewController:alert animated:YES completion:nil];
         });
     }
-    return YES;
 }
 
 @end

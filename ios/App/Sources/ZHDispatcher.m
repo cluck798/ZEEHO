@@ -11,6 +11,11 @@
 #import <UserNotifications/UserNotifications.h>
 
 static const NSTimeInterval kDispatchGuardTimeout = 180.0;
+#ifdef SINGLE_EDITION
+static NSString * const kZHWidgetAppGroup = @"group.com.zeeho.signpanel.single";
+#else
+static NSString * const kZHWidgetAppGroup = @"group.com.zeeho.signpanel";
+#endif
 
 @interface ZHDispatcher ()
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *kv;
@@ -20,9 +25,21 @@ static const NSTimeInterval kDispatchGuardTimeout = 180.0;
 @property (nonatomic, copy) NSString *panelHTMLCache;
 @property (nonatomic, copy) NSString *singleHTMLCache;
 @property (nonatomic, strong) NSURLSession *session;
+@property (nonatomic, assign) BOOL signinInFlight;
+@property (nonatomic, copy, nullable) NSString *signinInFlightBody;
+@property (nonatomic, strong) NSMutableArray<ZHDispatchCompletion> *pendingSigninCompletions;
 @end
 
 @implementation ZHDispatcher
+
++ (instancetype)sharedDispatcher {
+    static ZHDispatcher *instance = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        instance = [[self alloc] init];
+    });
+    return instance;
+}
 
 - (instancetype)init {
     if ((self = [super init])) {
@@ -35,6 +52,7 @@ static const NSTimeInterval kDispatchGuardTimeout = 180.0;
         config.timeoutIntervalForRequest = 60;
         config.timeoutIntervalForResource = 180;
         _session = [NSURLSession sessionWithConfiguration:config];
+        _pendingSigninCompletions = [NSMutableArray array];
     }
     return self;
 }
@@ -106,14 +124,54 @@ static const NSTimeInterval kDispatchGuardTimeout = 180.0;
 
 #pragma mark - 分发
 
+- (BOOL)isRunSigninURL:(NSString *)url method:(NSString *)method {
+    if (![[method uppercaseString] isEqualToString:@"POST"]) return NO;
+    NSURLComponents *comps = url.length ? [NSURLComponents componentsWithString:url] : nil;
+    return [comps.path isEqualToString:@"/api/run-signin"];
+}
+
 - (void)dispatchURL:(NSString *)url
              method:(NSString *)method
             headers:(NSDictionary *)headers
                body:(NSString *)body
          completion:(ZHDispatchCompletion)completion {
+    dispatch_block_t work = ^{
+        [self _dispatchURLOnMainQueue:url method:method headers:headers body:body completion:completion];
+    };
+    if ([NSThread isMainThread]) {
+        work();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), work);
+    }
+}
+
+- (void)_dispatchURLOnMainQueue:(NSString *)url
+                         method:(NSString *)method
+                        headers:(NSDictionary *)headers
+                           body:(NSString *)body
+                     completion:(ZHDispatchCompletion)completion {
     if (!self.scriptSource.length) {
-        completion(500, @{ @"Content-Type": @"text/plain; charset=utf-8" }, @"未找到核心脚本");
+        if (completion) completion(500, @{ @"Content-Type": @"text/plain; charset=utf-8" }, @"未找到核心脚本");
         return;
+    }
+
+    BOOL isSignin = [self isRunSigninURL:url method:method];
+    NSString *normalizedBody = body ?: @"";
+    if (isSignin) {
+        if (self.signinInFlight) {
+            if ([normalizedBody isEqualToString:(self.signinInFlightBody ?: @"")]) {
+                // 相同签到请求正在执行中：合并回调，避免重复发帖/点赞/签到
+                if (completion) [self.pendingSigninCompletions addObject:[completion copy]];
+            } else {
+                completion(409,
+                           @{ @"Content-Type": @"application/json" },
+                           @"{\"ok\":false,\"error\":\"签到任务正在执行中，请稍候\"}");
+            }
+            return;
+        }
+        self.signinInFlight = YES;
+        self.signinInFlightBody = normalizedBody;
+        if (completion) [self.pendingSigninCompletions addObject:[completion copy]];
     }
 
     JSContext *ctx = [[JSContext alloc] init];
@@ -122,7 +180,19 @@ static const NSTimeInterval kDispatchGuardTimeout = 180.0;
         if (finished) return;
         finished = YES;
         dispatch_async(dispatch_get_main_queue(), ^{
-            completion(status, respHeaders ?: @{}, respBody ?: @"");
+            NSDictionary *safeHeaders = respHeaders ?: @{};
+            NSString *safeBody = respBody ?: @"";
+            if (isSignin) {
+                NSArray<ZHDispatchCompletion> *callbacks = [self.pendingSigninCompletions copy];
+                [self.pendingSigninCompletions removeAllObjects];
+                self.signinInFlight = NO;
+                self.signinInFlightBody = nil;
+                for (ZHDispatchCompletion cb in callbacks) {
+                    cb(status, safeHeaders, safeBody);
+                }
+            } else {
+                if (completion) completion(status, safeHeaders, safeBody);
+            }
         });
     };
 
@@ -377,6 +447,289 @@ static const NSTimeInterval kDispatchGuardTimeout = 180.0;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kDispatchGuardTimeout * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         finish(500, @{ @"Content-Type": @"text/plain; charset=utf-8" }, @"脚本执行超时(180s)");
     });
+}
+
+- (void)runOneClickSigninWithCompletion:(void (^)(BOOL ok, NSString *summary))completion {
+    dispatch_block_t work = ^{
+        [self dispatchURL:@"http://zeeho.box/api/run-signin"
+                   method:@"POST"
+                  headers:@{ @"Content-Type": @"application/json" }
+                     body:@"{\"all\":true}"
+               completion:^(NSInteger status, NSDictionary *respHeaders, NSString *respBody) {
+            if (status < 200 || status >= 300 || !respBody.length) {
+                NSString *msg = respBody.length ? respBody : [NSString stringWithFormat:@"请求失败 (HTTP %ld)", (long)status];
+                if (completion) completion(NO, msg);
+                return;
+            }
+            NSData *data = [respBody dataUsingEncoding:NSUTF8StringEncoding];
+            NSDictionary *json = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
+            NSArray *results = ([json isKindOfClass:[NSDictionary class]] && [json[@"results"] isKindOfClass:[NSArray class]])
+                ? json[@"results"] : nil;
+            if (!results || results.count == 0) {
+                if (completion) completion(NO, @"未找到已登录账号，请先打开 App 登录");
+                return;
+            }
+
+            NSMutableArray<NSString *> *lines = [NSMutableArray array];
+            BOOL allOk = YES;
+            for (id item in results) {
+                if (![item isKindOfClass:[NSDictionary class]]) {
+                    allOk = NO;
+                    [lines addObject:@"签到结果格式异常"];
+                    continue;
+                }
+                NSDictionary *r = (NSDictionary *)item;
+                NSString *name = [r[@"userName"] isKindOfClass:[NSString class]] ? r[@"userName"] : @"";
+                NSString *prefix = name.length ? [name stringByAppendingString:@"："] : @"";
+                NSString *err = ([r[@"error"] isKindOfClass:[NSString class]] && [r[@"error"] length]) ? r[@"error"] : nil;
+
+                // 结合 steps 校验真实签到状态，避免核心脚本签到失败后仍置 result.success = true 导致误报
+                NSArray *steps = [r[@"steps"] isKindOfClass:[NSArray class]] ? r[@"steps"] : nil;
+                BOOL hasExplicitSigninOk = NO;
+                NSString *signinFailStep = nil;
+                for (id s in steps) {
+                    if (![s isKindOfClass:[NSString class]]) continue;
+                    NSString *step = (NSString *)s;
+                    if ([step hasPrefix:@"签到成功"] || [step hasPrefix:@"今日已签到"]) {
+                        hasExplicitSigninOk = YES;
+                    } else if ([step hasPrefix:@"签到失败"] || [step hasPrefix:@"签到异常"] || [step hasPrefix:@"执行异常"]) {
+                        if (!signinFailStep) signinFailStep = step;
+                    }
+                }
+
+                BOOL ok = [r[@"success"] boolValue] && !err && !signinFailStep && hasExplicitSigninOk;
+                if (ok) {
+                    NSInteger gain = [r[@"totalGain"] integerValue];
+                    NSInteger days = [r[@"continueDays"] integerValue];
+                    [lines addObject:[NSString stringWithFormat:@"%@签到成功，今日 +%ld 分，连签 %ld 天", prefix, (long)gain, (long)days]];
+                } else {
+                    allOk = NO;
+                    NSString *reason = err ?: (signinFailStep ?: @"未确认签到成功");
+                    [lines addObject:[NSString stringWithFormat:@"%@签到失败（%@）", prefix, reason]];
+                }
+            }
+
+            if (allOk && lines.count > 0) {
+                NSDateFormatter *df = [[NSDateFormatter alloc] init];
+                df.dateFormat = @"yyyy-MM-dd";
+                df.timeZone = [NSTimeZone systemTimeZone];
+                df.locale = [[NSLocale alloc] initWithLocaleIdentifier:@"en_US_POSIX"];
+                [[NSUserDefaults standardUserDefaults] setObject:[df stringFromDate:[NSDate date]]
+                                                          forKey:@"zeeho_last_signin_date"];
+            }
+            NSString *summary = lines.count ? [lines componentsJoinedByString:@"\n"] : @"未获取到有效签到结果";
+            if (completion) completion(allOk && lines.count > 0, summary);
+        }];
+    };
+
+    if ([NSThread isMainThread]) {
+        work();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), work);
+    }
+}
+
+- (void)queryTodaySignInStatusWithCompletion:(void (^)(BOOL ok, BOOL signedToday, NSString * _Nullable errorMessage))completion {
+    dispatch_block_t work = ^{
+        [self dispatchURL:@"http://zeeho.box/api/accounts"
+                   method:@"GET"
+                  headers:@{}
+                     body:nil
+               completion:^(NSInteger status, NSDictionary *respHeaders, NSString *respBody) {
+            if (status < 200 || status >= 300 || !respBody.length) {
+                NSString *msg = respBody.length ? respBody : [NSString stringWithFormat:@"获取账号列表失败 (HTTP %ld)", (long)status];
+                if (completion) completion(NO, NO, msg);
+                return;
+            }
+            NSData *data = [respBody dataUsingEncoding:NSUTF8StringEncoding];
+            NSDictionary *json = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
+            BOOL okFlag = [json isKindOfClass:[NSDictionary class]]
+                && [json[@"ok"] isKindOfClass:[NSNumber class]]
+                && [json[@"ok"] boolValue];
+            NSArray *accounts = (okFlag && [json[@"accounts"] isKindOfClass:[NSArray class]]) ? json[@"accounts"] : nil;
+            if (!accounts) {
+                if (completion) completion(NO, NO, @"账号列表数据解析失败");
+                return;
+            }
+            if (accounts.count == 0) {
+                if (completion) completion(NO, NO, @"未找到已登录账号，请先打开 App 登录");
+                return;
+            }
+
+            // 本地时区今日日期（YYYY-MM-DD）与当月（YYYY-MM）
+            NSDate *now = [NSDate date];
+            NSDateFormatter *dayFmt = [[NSDateFormatter alloc] init];
+            dayFmt.dateFormat = @"yyyy-MM-dd";
+            dayFmt.timeZone = [NSTimeZone systemTimeZone];
+            dayFmt.locale = [[NSLocale alloc] initWithLocaleIdentifier:@"en_US_POSIX"];
+            NSString *today = [dayFmt stringFromDate:now];
+
+            NSDateFormatter *monthFmt = [[NSDateFormatter alloc] init];
+            monthFmt.dateFormat = @"yyyy-MM";
+            monthFmt.timeZone = [NSTimeZone systemTimeZone];
+            monthFmt.locale = [[NSLocale alloc] initWithLocaleIdentifier:@"en_US_POSIX"];
+            NSString *month = [monthFmt stringFromDate:now];
+
+            // 任一账号明确未签即可返回 false。其余账号都已签时，才需要处理查询错误。
+            NSMutableArray<NSString *> *errors = [NSMutableArray array];
+
+            __block void (^queryAtIndex)(NSUInteger);
+            queryAtIndex = ^(NSUInteger idx) {
+                if (idx >= accounts.count) {
+                    if (errors.count > 0) {
+                        if (completion) completion(NO, NO, [errors componentsJoinedByString:@"\n"]);
+                    } else {
+                        if (completion) completion(YES, YES, nil);
+                    }
+                    queryAtIndex = nil;
+                    return;
+                }
+
+                NSDictionary *acc = [accounts[idx] isKindOfClass:[NSDictionary class]] ? accounts[idx] : nil;
+                id rawUid = acc[@"userId"];
+                NSString *uid = [rawUid isKindOfClass:[NSString class]] ? (NSString *)rawUid
+                    : ([rawUid isKindOfClass:[NSNumber class]] ? [(NSNumber *)rawUid stringValue] : nil);
+                if (!uid.length) {
+                    [errors addObject:@"账号缺少 userId，请重新登录后重试"];
+                    queryAtIndex(idx + 1);
+                    return;
+                }
+                NSString *name = [acc[@"userName"] isKindOfClass:[NSString class]] ? acc[@"userName"] : @"";
+                NSString *prefix = name.length ? [name stringByAppendingString:@"："] : @"";
+
+                NSURLComponents *uc = [NSURLComponents componentsWithString:@"http://zeeho.box/api/supplement"];
+                uc.queryItems = @[
+                    [NSURLQueryItem queryItemWithName:@"action" value:@"month"],
+                    [NSURLQueryItem queryItemWithName:@"month" value:month],
+                    [NSURLQueryItem queryItemWithName:@"userId" value:uid]
+                ];
+                NSString *reqURL = uc.URL.absoluteString ?: @"";
+
+                [self dispatchURL:reqURL
+                           method:@"GET"
+                          headers:@{}
+                             body:nil
+                       completion:^(NSInteger st, NSDictionary *hdrs, NSString *bodyStr) {
+                    if (st < 200 || st >= 300 || !bodyStr.length) {
+                        NSString *reason = bodyStr.length ? bodyStr : [NSString stringWithFormat:@"网络或接口异常 (HTTP %ld)", (long)st];
+                        [errors addObject:[NSString stringWithFormat:@"%@查询签到状态失败（%@）", prefix, reason]];
+                        queryAtIndex(idx + 1);
+                        return;
+                    }
+                    NSData *bData = [bodyStr dataUsingEncoding:NSUTF8StringEncoding];
+                    NSDictionary *resp = bData ? [NSJSONSerialization JSONObjectWithData:bData options:0 error:NULL] : nil;
+                    if (![resp isKindOfClass:[NSDictionary class]]) {
+                        [errors addObject:[NSString stringWithFormat:@"%@签到状态响应解析失败", prefix]];
+                        queryAtIndex(idx + 1);
+                        return;
+                    }
+                    BOOL respOk = [resp[@"ok"] isKindOfClass:[NSNumber class]] && [resp[@"ok"] boolValue];
+                    if (!respOk) {
+                        NSString *errMsg = ([resp[@"error"] isKindOfClass:[NSString class]] && [resp[@"error"] length]) ? resp[@"error"] : nil;
+                        if (!errMsg && [resp[@"message"] isKindOfClass:[NSString class]] && [resp[@"message"] length]) {
+                            errMsg = resp[@"message"];
+                        }
+                        if (!errMsg) {
+                            id codeVal = resp[@"code"];
+                            NSString *codeStr = [codeVal isKindOfClass:[NSString class]] ? codeVal
+                                : ([codeVal isKindOfClass:[NSNumber class]] ? [(NSNumber *)codeVal stringValue] : @"");
+                            errMsg = codeStr.length ? [NSString stringWithFormat:@"接口返回错误码 %@", codeStr] : @"接口返回异常或 Token 已失效";
+                        }
+                        [errors addObject:[NSString stringWithFormat:@"%@查询签到状态失败（%@）", prefix, errMsg]];
+                        queryAtIndex(idx + 1);
+                        return;
+                    }
+
+                    NSDictionary *respData = [resp[@"data"] isKindOfClass:[NSDictionary class]] ? resp[@"data"] : nil;
+                    NSArray *detailVos = [respData[@"nowSignDetailVos"] isKindOfClass:[NSArray class]] ? respData[@"nowSignDetailVos"] : nil;
+                    if (!detailVos) {
+                        [errors addObject:[NSString stringWithFormat:@"%@签到日历数据缺失", prefix]];
+                        queryAtIndex(idx + 1);
+                        return;
+                    }
+
+                    NSDictionary *todayEntry = nil;
+                    for (id entry in detailVos) {
+                        if (![entry isKindOfClass:[NSDictionary class]]) continue;
+                        if ([entry[@"createDate"] isKindOfClass:[NSString class]] && [entry[@"createDate"] isEqualToString:today]) {
+                            todayEntry = (NSDictionary *)entry;
+                            break;
+                        }
+                    }
+                    if (!todayEntry) {
+                        [errors addObject:[NSString stringWithFormat:@"%@签到日历中未找到今日（%@）记录", prefix, today]];
+                        queryAtIndex(idx + 1);
+                        return;
+                    }
+
+                    // JSON 布尔值也是 NSNumber。直接取 integerValue 会把 false 和小数误判为签到状态。
+                    id raw = todayEntry[@"signStatue"];
+                    NSString *code = [raw isKindOfClass:[NSString class]] ? raw : nil;
+                    if ([raw isKindOfClass:[NSNumber class]] &&
+                        CFGetTypeID((__bridge CFTypeRef)raw) != CFBooleanGetTypeID()) {
+                        code = [raw stringValue];
+                    }
+                    if ([code isEqualToString:@"1"] || [code isEqualToString:@"4"]) {
+                        queryAtIndex = nil;
+                        if (completion) completion(YES, NO, nil);
+                        return;
+                    }
+                    // 0 为已开盲盒，3/5 为已签。未来日期或未知状态不足以判断今日是否已签。
+                    if (![code isEqualToString:@"0"] && ![code isEqualToString:@"3"] && ![code isEqualToString:@"5"]) {
+                        [errors addObject:[NSString stringWithFormat:@"%@无法确认今日签到状态", prefix]];
+                    }
+                    queryAtIndex(idx + 1);
+                }];
+            };
+
+            queryAtIndex(0);
+        }];
+    };
+
+    if ([NSThread isMainThread]) {
+        work();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), work);
+    }
+}
+
+- (void)refreshWidgetSnapshotWithCompletion:(void (^)(BOOL ok))completion {
+    dispatch_block_t work = ^{
+        [self dispatchURL:@"http://zeeho.box/api/widget-snapshot"
+                   method:@"GET"
+                  headers:@{}
+                     body:nil
+               completion:^(NSInteger status, NSDictionary *respHeaders, NSString *respBody) {
+            if (status != 200 || !respBody.length) {
+                if (completion) completion(NO);
+                return;
+            }
+            NSData *jsonData = [respBody dataUsingEncoding:NSUTF8StringEncoding];
+            NSDictionary *snap = jsonData ? [NSJSONSerialization JSONObjectWithData:jsonData options:0 error:NULL] : nil;
+            BOOL snapOk = [snap isKindOfClass:[NSDictionary class]]
+                && [snap[@"ok"] isKindOfClass:[NSNumber class]]
+                && [snap[@"ok"] boolValue];
+            if (!snapOk) {
+                // 业务失败或 JSON 解析失败时保留已有有效快照，不覆盖缓存
+                if (completion) completion(NO);
+                return;
+            }
+            NSURL *dir = [[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:kZHWidgetAppGroup];
+            if (!dir) {
+                if (completion) completion(NO);
+                return;
+            }
+            NSURL *file = [dir URLByAppendingPathComponent:@"widget_snapshot.json"];
+            BOOL written = [respBody writeToFile:file.path atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+            if (completion) completion(written);
+        }];
+    };
+
+    if ([NSThread isMainThread]) {
+        work();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), work);
+    }
 }
 
 @end

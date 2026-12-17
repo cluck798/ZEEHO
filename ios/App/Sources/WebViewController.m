@@ -79,7 +79,7 @@ static UIColor *ZHPanelBackgroundColor(void) {
     _launchT0 = CACurrentMediaTime(); // 首屏耗时基准（诊断日志用）
     self.view.backgroundColor = ZHPanelBackgroundColor();
     self.activeTasks = [NSHashTable hashTableWithOptions:NSPointerFunctionsStrongMemory];
-    self.dispatcher = [[ZHDispatcher alloc] init];
+    self.dispatcher = [ZHDispatcher sharedDispatcher];
 
     WKWebViewConfiguration *config = [[WKWebViewConfiguration alloc] init];
     [config setURLSchemeHandler:self forURLScheme:kPanelScheme];
@@ -386,14 +386,11 @@ static UIColor *ZHPanelBackgroundColor(void) {
     NSString *last = [[NSUserDefaults standardUserDefaults] stringForKey:key];
     if ([last isEqualToString:today]) return;  // 今天已触发过
 
-    [self.dispatcher dispatchURL:@"http://zeeho.box/api/run-signin"
-                          method:@"POST"
-                         headers:@{@"Content-Type" : @"application/json"}
-                            body:@"{\"all\":true}"
-                      completion:^(NSInteger status, NSDictionary *respHeaders, NSString *respBody) {
-        // 仅 2xx 视为成功，写入当天日期避免重复触发；失败下次 tick 还会重试
-        if (status >= 200 && status < 300) {
-            [[NSUserDefaults standardUserDefaults] setObject:today forKey:key];
+    // 复用 ZHDispatcher 统一业务结果判断与并发保护：
+    // 仅全部账号明确签到成功/今日已签到时才会写入 zeeho_last_signin_date，失败不写以便后续 tick 重试。
+    [self.dispatcher runOneClickSigninWithCompletion:^(BOOL ok, NSString *summary) {
+        if (!ok) {
+            NSLog(@"[ZH] 后台定时签到未确认成功，等待后续重试: %@", summary);
         }
     }];
 }
